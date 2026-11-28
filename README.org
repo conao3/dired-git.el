@@ -1,11 +1,10 @@
-#+title: dired-git.el
 #+author: Naoya Yamashita
 
-[[https://github.com/conao3/dired-git.el][https://raw.githubusercontent.com/conao3/files/master/blob/headers/png/dired-git.el.png]]
-
-[[https://github.com/conao3/dired-git.el/blob/master/LICENSE][https://img.shields.io/github/license/conao3/dired-git.el.svg?style=flat-square]]
-[[https://github.com/conao3/dired-git.el/releases][https://img.shields.io/github/tag/conao3/dired-git.el.svg?style=flat-square]]
-[[https://github.com/conao3/dired-git.el/actions][https://github.com/conao3/dired-git.el/workflows/Main%20workflow/badge.svg]]
+#+html: <p align="center"><img src="docs/assets/banner.png" alt="dired-git.el: Show git repository information in dired buffer" width="880"></p>
+#+html: <p align="center"><strong>Show git repository information in dired buffer</strong></p>
+#+html: <p align="center"><a href="https://github.com/conao3/dired-git.el/actions/workflows/test.yml"><img src="https://github.com/conao3/dired-git.el/actions/workflows/test.yml/badge.svg?branch=master" alt="CI"></a> <a href="https://elispore.conao3.com/?q=repo:conao3/dired-git.el"><img src="https://img.shields.io/static/v1?label=elispore&message=dired-git.el&color=c96442" alt="Elispore"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/dired-git.el" alt="License"></a> <a href="dired-git.el"><img src="https://img.shields.io/badge/Emacs-26.1%2B-7F5AB6" alt="Emacs 26.1+"></a> <a href="https://github.com/conao3/dired-git.el/stargazers"><img src="https://img.shields.io/github/stars/conao3/dired-git.el?style=flat" alt="GitHub stars"></a></p>
+#+html: <p align="center"><a href="#features">Features</a> | <a href="#installation">Installation</a> | <a href="#usage">Usage</a> | <a href="#license">License</a></p>
+#+html: <h1>dired-git.el</h1>
 
 Git integration for Emacs dired. Display branch names, ahead/behind counts, and perform batch Git operations directly from your directory listings.
 
