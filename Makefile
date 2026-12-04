@@ -70,8 +70,7 @@ help:
 build: $(ELS:%.el=%.elc)
 
 lint: .cask/installed
-	EMACS="$(EMACS)" $(CASK) exec $(EMACS) -Q --batch -l package-lint \
-	  --eval "(setq package-archives '((\"gnu\" . \"https://elpa.gnu.org/packages/\") (\"melpa\" . \"https://melpa.org/packages/\")))" \
+	EMACS="$(EMACS)" $(CASK) emacs --batch -l package-lint \
 	  -f package-lint-batch-and-exit $(ELS)
 	EMACS="$(EMACS)" $(CASK) exec $(EMACS) -Q --batch -l checkdoc $(ELS) \
 	  --eval '(let ((checkdoc-pending-errors nil) (checkdoc-diagnostic-buffer "*dired-git checkdoc*")) (checkdoc-current-buffer t) (with-current-buffer checkdoc-diagnostic-buffer (goto-char (point-min)) (when (re-search-forward ":[0-9]+: " nil t) (princ (buffer-string)) (kill-emacs 1))))'
