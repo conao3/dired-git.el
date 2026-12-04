@@ -1,11 +1,11 @@
-;;; dired-git.el --- Git integration for dired  -*- lexical-binding: t; -*-
+;;; dired-git.el --- Git integration for Dired  -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2019  Naoya Yamashita
 
 ;; Author: Naoya Yamashita <conao3@gmail.com>
 ;; Version: 0.0.1
 ;; Keywords: tools
-;; Package-Requires: ((emacs "26.1") (async-await "1.0") (async "1.9.4") (all-the-icons "2.2.0") (ppp "1.0.0"))
+;; Package-Requires: ((emacs "26.1") (async-await "1.0") (promise "1.1") (async "1.9.4") (all-the-icons "2.2.0") (ppp "1.0.0"))
 ;; URL: https://github.com/conao3/dired-git.el
 
 ;; This program is free software: you can redistribute it and/or modify
@@ -23,7 +23,7 @@
 
 ;;; Commentary:
 
-;; Git integration for dired.
+;; Git integration for Dired.
 
 ;; To use this package, simply add this to your init.el:
 ;;   (add-hook 'dired-mode-hook 'dired-git-mode)
@@ -36,267 +36,208 @@
 (require 'subr-x)
 (require 'dired)
 (require 'async-await)
+(require 'promise)
 (require 'all-the-icons)
 (require 'ppp)
 
 (defgroup dired-git nil
-  "Git integration for dired."
+  "Git integration for Dired."
   :prefix "dired-git-"
   :group 'tools
   :link '(url-link :tag "Github" "https://github.com/conao3/dired-git.el"))
 
 (defcustom dired-git-disable-dirs '("~/")
-  "List of directory that disables `dired-git' even if it is enabled."
-  :group 'dired-git
-  :type 'sexp)
+  "List of directories where `dired-git-mode' skips annotations."
+  :type '(repeat directory))
 
 (defcustom dired-git-parallel 4
-  "Number of parallel processes."
-  :group 'dired-git
-  :type 'integer)
+  "Maximum number of Git processes to run in parallel."
+  :type '(integer :match (lambda (_ value)
+                           (and (integerp value) (> value 0)))))
 
 (defface dired-git-branch-master
-  '((t (:foreground "SpringGreen" :weight bold)))
-  "Face of showing branch master.")
+  '((t (:inherit success :weight bold)))
+  "Face for the master or main branch.")
 
 (defface dired-git-branch-else
-  '((t (:foreground "cyan" :weight bold)))
-  "Face of showing branch else.")
-
-
-;;; Manage Overlays
-
-(defun dired-git--add-overlay (pos string)
-  "Add overlay to display STRING at POS."
-  (let ((ov (make-overlay (1- pos) pos)))
-    (overlay-put ov 'dired-git-overlay t)
-    (overlay-put ov 'after-string string)))
-
-(defun dired-git--overlays-in (beg end)
-  "Get all dired-git overlays between BEG to END."
-  (cl-remove-if-not
-   (lambda (ov)
-     (overlay-get ov 'dired-git-overlay))
-   (overlays-in beg end)))
-
-(defun dired-git--overlays-at (pos)
-  "Get dired-git overlays at POS."
-  (apply #'dired-git--overlays-in `(,pos ,pos)))
-
-(defun dired-git--remove-all-overlays ()
-  "Remove all `dired-git' overlays."
-  (save-restriction
-    (widen)
-    (mapc #'delete-overlay (dired-git--overlays-in (point-min) (point-max)))))
-
-
-;;; Function
+  '((t (:inherit font-lock-keyword-face :weight bold)))
+  "Face for other branch names.")
 
 (defvar dired-git-mode)
 
-(defvar dired-git-width-header "**dired-git/width**"
-  "String used as key to save width meta information.
-Must contain a slash(/).  This ensures that it does not conflict
-with file names.  Because slashes are never included in file names.")
+(defvar-local dired-git--request nil
+  "Identity of the current annotation request, or nil.")
 
-(defvar-local dired-git-working nil
-  "If non-nil, now working dired-git process.")
+(defvar-local dired-git--cache nil
+  "Most recently collected Git information for this buffer.")
 
-(defvar-local dired-git-hashtable nil
-  "Hashtable stored git information.
-Key is file absolute path, value is alist of information.")
+(defun dired-git--remove-overlays ()
+  "Remove the Git annotations from the current buffer."
+  (remove-overlays nil nil 'dired-git-overlay t))
 
-(defun dired-git--create-overlay-string (table file &optional width)
-  "Create overlay string from data for FILE from TABLE.
-WIDTH stored maxlength to align column."
-  (let* ((data (gethash file table))
-         (width* (or width (gethash dired-git-width-header table)))
-         (w-branch  (alist-get 'branch width*))
-         (w-forward (alist-get 'forward width*))
-         (w-behind  (alist-get 'behind width*)))
-    (if (not data)
-        (concat
-         ;; all-the-icons width equals 2 spaces
-         (format (format "%%s %%-%ds\t" w-branch) "  " "")
-         (format (format "%%s\t%%%ds\t" w-forward) "  " "")
-         (format (format "%%s\t%%%ds\t" w-behind) "  " ""))
-      (let-alist data
-        ;; branch, remote, ff, forward, behind
-        (concat
-         (format (format "%%s %%-%ds\t" w-branch)
-                 (all-the-icons-octicon "git-branch")
-                 (propertize .branch
-                             'face (if (string= "master" .branch)
-                                       'dired-git-branch-master
-                                     'dired-git-branch-else)))
-         (format (format "%%s\t%%-%ds\t" w-forward)
-                 (pcase .forward
-                   ("0" "  ")
-                   ("-" (all-the-icons-octicon "stop" :v-adjust 0.0 :height 0.9))
-                   (_   (all-the-icons-octicon "diff-added" :v-adjust 0.0 :height 0.8)))
-                 (pcase .forward
-                   ("0" "")
-                   ("-" "-")
-                   (_   .forward)))
-         (format (format "%%s\t%%-%ds\t" w-behind)
-                 (pcase .behind
-                   ("0" "  ")
-                   ("-" (all-the-icons-octicon "stop" :v-adjust 0.0 :height 0.9))
-                   (_   (all-the-icons-octicon "diff-removed" :v-adjust 0.0 :height 0.8)))
-                 (pcase .behind
-                   ("0" "")
-                   ("-" "-")
-                   (_   .behind))))))))
+(defun dired-git--map-entries (function)
+  "Call FUNCTION with the file name of each Dired entry at its line end."
+  (save-excursion
+    (goto-char (point-min))
+    (while (not (eobp))
+      (let ((file (dired-get-filename nil 'noerror)))
+        (when file
+          (end-of-line)
+          (funcall function file)))
+      (forward-line 1))))
 
-(defun dired-git--promise-git-info (buf)
-  "Return promise to get branch name for dired BUF."
-  (promise-then
-   (let ((default-directory (with-current-buffer buf
-                              dired-directory)))
+(defun dired-git--repositories ()
+  "Return the Git working tree roots listed in this Dired buffer."
+  (let (directories)
+    (dired-git--map-entries
+     (lambda (file)
+       (unless (member (file-name-nondirectory file) '("." ".."))
+         (let ((marker (expand-file-name ".git" (file-name-as-directory file))))
+           (when (or (file-directory-p marker) (file-regular-p marker))
+             (push file directories))))))
+    (delete-dups (nreverse directories))))
+
+(defun dired-git--parse-status (output)
+  "Read Git porcelain v2 status OUTPUT into an annotation plist."
+  (let ((records (split-string output "\0" t))
+        branch oid ahead behind changed untracked)
+    (while records
+      (let ((record (pop records)))
+        (cond
+         ((string-prefix-p "# branch.head " record)
+          (setq branch (substring record 14)))
+         ((string-prefix-p "# branch.oid " record)
+          (setq oid (substring record 13)))
+         ((string-match "\\`# branch\\.ab +[+]\\([0-9]+\\) -\\([0-9]+\\)\\'" record)
+          (setq ahead (string-to-number (match-string 1 record))
+                behind (string-to-number (match-string 2 record))))
+         ((string-prefix-p "? " record)
+          (setq untracked t))
+         ((string-prefix-p "2 " record)
+          ;; A rename or copy has an extra NUL-delimited source path.
+          (setq changed t)
+          (pop records))
+         ((or (string-prefix-p "1 " record) (string-prefix-p "u " record))
+          (setq changed t)))))
+    (when branch
+      (list :branch (if (and (equal branch "(detached)") oid)
+                        (concat "HEAD " (substring oid 0 (min 7 (length oid))))
+                      branch)
+            :ahead ahead :behind behind :changed changed :untracked untracked))))
+
+(defun dired-git--status (directory)
+  "Return a promise for Git status in DIRECTORY."
+  (let ((default-directory (file-name-as-directory directory)))
+    (promise-then
      (promise:make-process
-      (list
-       shell-file-name
-       shell-command-switch
-       "find . -mindepth 1 -maxdepth 1 -type d | sort | tr \\\\n \\\\0 | \
-xargs -0 -I^ sh -c \"
-cd '^'
-git rev-parse --is-inside-work-dir >/dev/null 2>&1 || exit 0
-if [ \\\"true\\\" = \\\"\\$(git rev-parse --is-inside-git-dir)\\\" ]; then exit 0; fi
-if [ \\\"\\$PWD\\\" != \\\"\\$(git rev-parse --show-toplevel)\\\" ]; then exit 0; fi
-branch=\\\"\\$(git symbolic-ref --short HEAD)\\\"
-remote=\\\"\\$(git config --get branch.\\${branch}.remote)\\\"
+      '("git" "--no-optional-locks" "status" "--porcelain=v2" "-z"
+        "--branch" "--ahead-behind" "--untracked-files=normal"))
+     (lambda (output)
+       (dired-git--parse-status (car output)))
+     ;; One failed repository must not hide the others.
+     (lambda (_reason) nil))))
 
-git rev-parse \\${remote}/\\${branch} >/dev/null 2>&1
-if [ 0 -ne \\$? ]; then
-  forward=\\\"-\\\"
-  behind=\\\"-\\\"
-else
-  forward=\\\"\\$(git log \\${remote}/\\${branch}..\\${branch} --oneline | wc -l)\\\"
-  behind=\\\"\\$(git log \\${branch}..\\${remote}/\\${branch} --oneline | wc -l)\\\"
-fi
+(defun dired-git--current-request-p (buffer request)
+  "Return non-nil when REQUEST can still update BUFFER."
+  (and (buffer-live-p buffer)
+       (with-current-buffer buffer
+         (and dired-git-mode (eq dired-git--request request)))))
 
-echo \\\"(\
- file \\\\\\\"\\$PWD\\\\\\\"\
- branch \\\\\\\"\\${branch}\\\\\\\"\
- remote \\\\\\\"\\${remote}\\\\\\\"\
- forward \\\\\\\"\\${forward}\\\\\\\"\
- behind \\\\\\\"\\${behind}\\\\\\\"\
-)\\\"
-\"
-")))
-   (lambda (res)
-     (seq-let (stdout stderr) res
-       (if (not (string-empty-p stderr))
-           (promise-reject `(fail-git-info-invalid-output ,stdout ,stderr))
-         (promise-resolve stdout))))
-   (lambda (reason)
-     (promise-reject `(fail-git-info-command ,reason)))))
+(async-defun dired-git--collect (buffer request directories)
+  "Collect Git status for DIRECTORIES while REQUEST is current in BUFFER."
+  (let ((table (make-hash-table :test #'equal))
+        (parallel (max 1 dired-git-parallel)))
+    (while (and directories (dired-git--current-request-p buffer request))
+      (let* ((batch (seq-take directories parallel))
+             (statuses (await (promise-all (mapcar #'dired-git--status batch)))))
+        (cl-mapc (lambda (directory status)
+                   (when status (puthash directory status table)))
+                 batch statuses))
+      (setq directories (seq-drop directories parallel)))
+    table))
 
-(defun dired-git--promise-create-hash-table (_buf stdout)
-  "Return promise to create hash table from STDOUT.
-STDOUT is return value form `dired-git--promise-git-info'."
-  (promise-then
-   (promise:async-start
-    `(lambda ()
-       (require 'subr-x)
-       (let ((stdout (read (format "(%s)" ,stdout)))
-             (table (make-hash-table :test 'equal))
-             width-alist)
-         (dolist (elm stdout)
-           (puthash (plist-get elm 'file)
-                    `((branch  . ,(plist-get elm 'branch))
-                      (remote  . ,(plist-get elm 'remote))
-                      (forward . ,(plist-get elm 'forward))
-                      (behind  . ,(plist-get elm 'behind)))
-                    table)
-           (dolist (key '(branch remote forward behind))
-             (when-let ((width (string-width (plist-get elm key))))
-               (when (< (or (alist-get key width-alist) 0) width)
-                 (setf (alist-get key width-alist) width)))))
-         (puthash ,dired-git-width-header width-alist table)
-         (prin1-to-string table))))
-   (lambda (res)
-     (promise-resolve (read res)))
-   (lambda (reason)
-     (promise-reject `(fail-create-hash-table ,stdout ,reason)))))
+(defun dired-git--annotation (status)
+  "Format the Git annotation for STATUS."
+  (let ((branch (plist-get status :branch))
+        (ahead (plist-get status :ahead))
+        (behind (plist-get status :behind))
+        (changed (plist-get status :changed))
+        (untracked (plist-get status :untracked)))
+    (concat
+     (when (and (display-graphic-p)
+                (find-font (font-spec :family "github-octicons")))
+       (concat (all-the-icons-octicon "git-branch") " "))
+     (propertize branch 'face (if (member branch '("main" "master"))
+                                  'dired-git-branch-master
+                                'dired-git-branch-else))
+     (if (and ahead behind)
+         (format "  +%d -%d" ahead behind)
+       "  no upstream")
+     (if (or changed untracked)
+         (concat (when changed "  modified") (when untracked "  untracked"))
+       "  clean"))))
 
-(defun dired-git--promise-add-annotation (buf table)
-  "Add git annotation for BUF.
-TABLE is hash table returned value by `dired-git--promise-git-info'."
-  (promise-new
-   (lambda (resolve reject)
-     (condition-case err
-         (with-current-buffer buf
-           (when-let* ((width (gethash dired-git-width-header table)))
-             (save-excursion
-               (goto-char (point-min))
-               (while (not (eobp))
-                 (when-let ((file (dired-get-filename nil 'noerror)))
-                   (dired-git--add-overlay
-                    (point)
-                    (dired-git--create-overlay-string table file width)))
-                 (dired-next-line 1))
-               (funcall resolve t))))
-       (error
-        (funcall reject `(fail-add-annotation ,table ,err)))))))
+(defun dired-git--render (table)
+  "Replace Git overlays with annotations from TABLE."
+  (dired-git--remove-overlays)
+  (let ((column 0)
+        entries)
+    (dired-git--map-entries
+     (lambda (file)
+       (setq column (max column (current-column)))
+       (let ((status (gethash file table)))
+         (when status (push (cons (point) status) entries)))))
+    (pcase-dolist (`(,pos . ,status) entries)
+      (let ((overlay (make-overlay (1- pos) pos)))
+        (overlay-put overlay 'dired-git-overlay t)
+        (overlay-put overlay 'evaporate t)
+        (overlay-put overlay 'after-string
+                     (concat (propertize " " 'display
+                                         `(space :align-to ,(+ column 2)))
+                             (dired-git--annotation status)))))))
 
-
-;;; Interactive functions
-
-(async-defun dired-git-refresh (&optional buf cachep)
-  "Refresh git overlays for BUF or `current-buffer'.
-IF CACHEP is non-nil and cache is avairable, use it and omit invoke shell commands"
-  (interactive (list (prog1 (current-buffer)
-                       (setq-local dired-git-working nil))))
-  (let* ((buf* (or buf (current-buffer)))
-         (cachep* (and cachep
-                       (with-current-buffer buf* dired-git-hashtable)))
-         stdout hash ov)
-    (condition-case err
-        (when (with-current-buffer buf*
-                (and dired-git-mode
-                     (not dired-git-working)
-                     (not (member
-                           (expand-file-name dired-directory)
-                           (mapcar #'expand-file-name dired-git-disable-dirs)))))
-          (with-current-buffer buf*
-            (setq-local tab-width 1)
-            (setq-local dired-git-working t)
-            (if cachep*
-                (setq hash dired-git-hashtable)
-              (setq-local dired-git-hashtable nil))
-            (dired-git--remove-all-overlays))
-          (unless cachep*
-            (setq stdout (await (dired-git--promise-git-info buf*)))
-            (setq hash   (await (dired-git--promise-create-hash-table buf* stdout))))
-          (setq ov (await (dired-git--promise-add-annotation buf* hash)))
-          (unless ov
-            (error "Nil is returned from `dired-git--promise-add-annotation'"))
-          (with-current-buffer buf*
-            (setq-local dired-git-working nil)
-            (setq-local dired-git-hashtable hash)))
-      (error
-       (pcase err
-         (`(error (fail-git-info-command ,reason))
-          (warn "Fail invoke git command
-  buffer: %s\n  reason:%s"
-                (prin1-to-string buf*) reason))
-         (`(error (fail-git-info-invalid-output ,stdout ,stderr))
-          (warn "Fail invoke git command.  Include stderr output
-  buffer: %s\n  stdout: %s\n  stderr: %s"
-                (prin1-to-string buf*) stdout stderr))
-         (`(error (fail-create-hash-table ,stdout ,reason))
-          (warn "Fail create hash table
-  buffer: %s\n  stdout: %s\n  reason: %s"
-                (prin1-to-string buf*) stdout reason))
-         (`(error (fail-add-annotation ,table ,reason))
-          (warn "Fail add annotation
-  buffer: %s\n  table: %s\n  reason: %s"
-                (prin1-to-string buf*) table  reason))
-         (_
-          (warn "Fail dired-git-refresh
-  buffer: %s\n  reason: %s"
-                (prin1-to-string buf*) err)))))))
+;;;###autoload
+(defun dired-git-refresh (&optional buffer cachep)
+  "Refresh Git annotations for BUFFER, defaulting to the current buffer.
+If CACHEP is non-nil, reuse the last completed Git query when available."
+  (interactive)
+  (let ((buffer (or buffer (current-buffer))))
+    (with-current-buffer buffer
+      (save-restriction
+        (widen)
+        (setq dired-git--request nil)
+        (cond
+         ((or (not dired-git-mode)
+              (file-remote-p default-directory)
+              (member (directory-file-name (expand-file-name default-directory))
+                      (mapcar (lambda (dir)
+                                (directory-file-name (expand-file-name dir)))
+                              dired-git-disable-dirs)))
+          (setq dired-git--cache nil)
+          (dired-git--remove-overlays))
+         ((and cachep dired-git--cache)
+          (dired-git--render dired-git--cache))
+         (t
+          (let ((request (list 'dired-git))
+                (directories (dired-git--repositories)))
+            (setq dired-git--request request)
+            (promise-then
+             (if directories
+                 (dired-git--collect buffer request directories)
+               (promise-resolve (make-hash-table :test #'equal)))
+             (lambda (table)
+               (when (dired-git--current-request-p buffer request)
+                 (with-current-buffer buffer
+                   (save-restriction
+                     (widen)
+                     (setq dired-git--request nil
+                           dired-git--cache table)
+                     (dired-git--render table)))))
+             (lambda (reason)
+               (when (dired-git--current-request-p buffer request)
+                 (with-current-buffer buffer
+                   (setq dired-git--request nil))
+                 (message "Dired Git refresh failed: %S" reason)))))))))))
 
 ;;;###autoload
 (defun dired-git-refresh-using-cache ()
@@ -318,7 +259,7 @@ COMMAND is invoked in parallel number of `dired-git-parallel'."
       (user-error "Directory is needed, filtered: %s" (string-join files ", ")))
     (while dirs*
       (let (pick)
-        (dotimes (_ dired-git-parallel)
+        (dotimes (_ (max 1 dired-git-parallel))
           (push (pop dirs*) pick))
         (ppp-debug 'dired-git
           "Invoke command for dirs\n%s"
@@ -351,144 +292,136 @@ COMMAND is invoked in parallel number of `dired-git-parallel'."
                       (list :dir dir :command command)))))))))))))
 
 (defun dired-git--shell-command-in-marked-dirs (command)
-  "Do COMMAND in directories marked dired buffer."
+  "Run COMMAND in the marked Dired directories."
   (dired-git--shell-command-in-dirs command (dired-get-marked-files)))
 
 ;;;###autoload
 (defun dired-git-status ()
-  "Status with for marked directories in dired buffer."
+  "Show Git status for the marked Dired directories."
   (interactive)
   (dired-git--shell-command-in-marked-dirs "git status"))
 
 ;;;###autoload
 (defun dired-git-commit (msg)
-  "Commit with MSG for marked directories in dired buffer."
-  (interactive (read-string "Commit message: "))
+  "Commit with MSG for marked directories in Dired buffer."
+  (interactive (list (read-string "Commit message: ")))
   (dired-git--shell-command-in-marked-dirs
-   (format "git commit -am \"%s\"" (shell-quote-argument msg))))
+   (format "git commit -am %s" (shell-quote-argument msg))))
 
 ;;;###autoload
 (defun dired-git-stage ()
-  "Stage all for marked directories in dired buffer."
+  "Stage all for marked directories in Dired buffer."
   (interactive)
   (dired-git--shell-command-in-marked-dirs "git add -A"))
 
 ;;;###autoload
 (defun dired-git-unstage ()
-  "Unstage all for marked directories in dired buffer."
+  "Unstage all for marked directories in Dired buffer."
   (interactive)
   (dired-git--shell-command-in-marked-dirs "git reset --mixed"))
 
 ;;;###autoload
 (defun dired-git-stash ()
-  "Stash all for marked directories in dired buffer."
+  "Stash all for marked directories in Dired buffer."
   (interactive)
   (dired-git--shell-command-in-marked-dirs "git stash"))
 
 ;;;###autoload
 (defun dired-git-stash-pop ()
-  "Stash pop all for marked directories in dired buffer."
+  "Stash pop all for marked directories in Dired buffer."
   (interactive)
   (dired-git--shell-command-in-marked-dirs "git stash pop"))
 
 ;;;###autoload
 (defun dired-git-reset-hard ()
-  "Reset --hard all for marked directories in dired buffer."
+  "Reset --hard all for marked directories in Dired buffer."
   (interactive)
   (dired-git--shell-command-in-marked-dirs "git reset --hard"))
 
 ;;;###autoload
 (defun dired-git-branch (branch)
-  "Checkout to BRANCH all for marked directories in dired buffer."
-  (interactive (read-string "Branch name: "))
+  "Checkout to BRANCH all for marked directories in Dired buffer."
+  (interactive (list (read-string "Branch name: ")))
   (dired-git--shell-command-in-marked-dirs
    (format "git checkout %s" (shell-quote-argument branch))))
 
 ;;;###autoload
 (defun dired-git-tag (tag)
-  "Tag current HEAD to TAG all for marked directories in dired buffer."
-  (interactive (read-string "Branch name: "))
+  "Tag current HEAD to TAG all for marked directories in Dired buffer."
+  (interactive (list (read-string "Tag name: ")))
   (dired-git--shell-command-in-marked-dirs
    (format "git tag %s" (shell-quote-argument tag))))
 
 ;;;###autoload
 (defun dired-git-fetch ()
-  "Fetch all for marked directories in dired buffer."
+  "Fetch all for marked directories in Dired buffer."
   (interactive)
   (dired-git--shell-command-in-marked-dirs "git fetch --all"))
 
 ;;;###autoload
 (defun dired-git-pull ()
-  "Pull for marked directories in dired buffer."
+  "Pull for marked directories in Dired buffer."
   (interactive)
   (dired-git--shell-command-in-marked-dirs "git pull"))
 
 ;;;###autoload
 (defun dired-git-merge (branch)
-  "Merge BRANCH for marked directories in dired buffer."
-  (interactive (read-string "Branch name: "))
+  "Merge BRANCH for marked directories in Dired buffer."
+  (interactive (list (read-string "Branch name: ")))
   (dired-git--shell-command-in-marked-dirs
-   (format "git merge %s" branch)))
+   (format "git merge %s" (shell-quote-argument branch))))
 
 ;;;###autoload
 (defun dired-git-push ()
-  "Push for marked directories in dired buffer."
+  "Push for marked directories in Dired buffer."
   (interactive)
   (dired-git--shell-command-in-marked-dirs "git push"))
 
 ;;;###autoload
 (defun dired-git-run (command)
-  "Invoke COMMAND for marked directories in dired buffer."
-  (interactive (read-string "Command: " "git "))
+  "Invoke COMMAND for marked directories in Dired buffer."
+  (interactive (list (read-string "Command: " "git ")))
   (dired-git--shell-command-in-marked-dirs
    (mapconcat #'shell-quote-argument (split-string command " ") " ")))
+
+(defun dired-git-dispatch ()
+  "Choose a Git command for the marked directories."
+  (interactive)
+  (let* ((commands '("status" "stage" "unstage" "commit" "stash" "stash-pop"
+                     "branch" "tag" "fetch" "pull" "merge" "push" "reset-hard"
+                     "run"))
+         (choice (completing-read "Dired Git command: " commands nil t nil nil "status")))
+    (call-interactively (intern (concat "dired-git-" choice)))))
 
 
 ;;; Minor mode management
 
-(defun dired-git--advice-refresh (fn &rest args)
-  "Advice function for FN with ARGS."
-  (apply fn args)
-  (when dired-git-mode
-    (dired-git-refresh)))
-
-(defun dired-git--advice-refresh-using-cache (fn &rest args)
-  "Advice function for FN with ARGS."
-  (apply fn args)
-  (when dired-git-mode
-    (dired-git-refresh-using-cache)))
-
-(defvar dired-git-advice-alist
-  '((dired-readin                . dired-git--advice-refresh)
-    (dired-revert                . dired-git--advice-refresh)
-    (dired-internal-do-deletions . dired-git--advice-refresh-using-cache)
-    (dired-narrow--internal      . dired-git--advice-refresh-using-cache))
-  "Alist defined advice functions.")
-
-(defun dired-git--setup ()
-  "Setup dired-git minor-mode."
-  (pcase-dolist (`(,sym . ,fn) dired-git-advice-alist)
-    (advice-add sym :around fn))
-  (dired-git-refresh (current-buffer)))
-
 (defun dired-git--teardown ()
-  "Teardown all overlays added by dired-git."
-  (setq-local dired-git-hashtable nil)
-  (setq-local dired-git-working nil)
-  (dired-git--remove-all-overlays))
+  "Stop updating annotations and remove existing overlays."
+  (remove-hook 'dired-after-readin-hook #'dired-git-refresh t)
+  (remove-hook 'change-major-mode-hook #'dired-git--teardown t)
+  (setq dired-git--cache nil
+        dired-git--request nil)
+  (save-restriction
+    (widen)
+    (dired-git--remove-overlays)))
 
 ;;;###autoload
 (define-minor-mode dired-git-mode
-  "Minor mode to add git information for dired."
+  "Display Git information alongside repositories listed in Dired."
   :lighter " Dired-git"
-  :require 'dired-git
   :group 'dired-git
   :keymap `((,(kbd "=") . dired-git-dispatch))
-  (if (not (derived-mode-p 'dired-mode))
-      (error "`dired-git-mode' is only compatible with `dired-mode'")
-    (if dired-git-mode
-        (dired-git--setup)
-      (dired-git--teardown))))
+  (cond
+   ((not dired-git-mode)
+    (dired-git--teardown))
+   ((derived-mode-p 'dired-mode)
+    (add-hook 'dired-after-readin-hook #'dired-git-refresh nil t)
+    (add-hook 'change-major-mode-hook #'dired-git--teardown nil t)
+    (dired-git-refresh))
+   (t
+    (setq dired-git-mode nil)
+    (user-error "Dired Git mode requires Dired"))))
 
 (provide 'dired-git)
 

@@ -22,13 +22,14 @@ PACKAGE_NAME := dired-git
 REPO_NAME    := dired-git.el
 
 EMACS        ?= emacs
-ELS          := $(shell cask files)
+CASK        ?= cask
+ELS          := dired-git.el
 
 GIT_HOOKS    := pre-commit
 
 ##################################################
 
-.PHONY: all git-hook help build test clean
+.PHONY: all git-hook help build lint test check clean
 
 all: git-hook help
 
@@ -43,6 +44,7 @@ help:
 	$(info ========)
 	$(info   - make          # Install git-hook to your local .git folder)
 	$(info   - make build    # Compile Elisp files)
+	$(info   - make lint     # Run package-lint and checkdoc)
 	$(info   - make test     # Compile Elisp files and test $(PACKAGE_NAME))
 	$(info )
 	$(info Cleaning)
@@ -55,19 +57,29 @@ help:
 
 ##############################
 
-%.elc: %.el .cask
-	cask exec $(EMACS) -Q --batch -f batch-byte-compile $<
-
-.cask: Cask
-	cask install
+.cask/installed: Cask $(ELS)
+	EMACS="$(EMACS)" $(CASK) install
 	touch $@
+
+%.elc: %.el .cask/installed
+	EMACS="$(EMACS)" $(CASK) exec $(EMACS) -Q --batch \
+	  --eval '(setq byte-compile-error-on-warn t)' -f batch-byte-compile $<
 
 ##############################
 
 build: $(ELS:%.el=%.elc)
 
+lint: .cask/installed
+	EMACS="$(EMACS)" $(CASK) exec $(EMACS) -Q --batch -l package-lint \
+	  --eval "(setq package-archives '((\"gnu\" . \"https://elpa.gnu.org/packages/\") (\"melpa\" . \"https://melpa.org/packages/\")))" \
+	  -f package-lint-batch-and-exit $(ELS)
+	EMACS="$(EMACS)" $(CASK) exec $(EMACS) -Q --batch -l checkdoc $(ELS) \
+	  --eval '(let ((checkdoc-pending-errors nil) (checkdoc-diagnostic-buffer "*dired-git checkdoc*")) (checkdoc-current-buffer t) (with-current-buffer checkdoc-diagnostic-buffer (goto-char (point-min)) (when (re-search-forward ":[0-9]+: " nil t) (princ (buffer-string)) (kill-emacs 1))))'
+
 test: build
-	cask exec buttercup -L .
+	EMACS="$(EMACS)" $(CASK) exec $(EMACS) -Q --batch -L . -l test/dired-git-tests.el -f cort-test-run
+
+check: lint test
 
 clean:
 	rm -rf $(ELS:%.el=%.elc) .cask
