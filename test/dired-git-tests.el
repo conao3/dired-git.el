@@ -25,34 +25,37 @@
 
 ;;; Code:
 
-(require 'cort)
+(require 'ert)
 (require 'dired-aux)
 (require 'dired-git)
 
 (defun dired-git-test--git (directory &rest args)
-  "Run Git with ARGS in DIRECTORY, failing with its output on error."
+  "Run Git with ARGS in DIRECTORY, returning output or failing."
   (let ((default-directory (file-name-as-directory directory)))
     (with-temp-buffer
       (unless (zerop (apply #'process-file "git" nil '(t t) nil args))
-        (error "Git %S failed: %s" args (buffer-string))))))
+        (error "Git %S failed: %s" args (buffer-string)))
+      (buffer-string))))
 
 (defun dired-git-test--write (directory file contents)
   "Write CONTENTS to FILE inside DIRECTORY."
   (write-region contents nil (expand-file-name file directory) nil 'silent))
 
-(defun dired-git-test--repository (root name)
-  "Create a test repository called NAME under ROOT."
+(defun dired-git-test--repository (root name &optional unborn)
+  "Create repository NAME under ROOT, leaving it UNBORN if non-nil."
   (let ((directory (expand-file-name name root)))
     (make-directory (expand-file-name "subdir" directory) t)
     (dired-git-test--git directory "init" "-q" "--template=")
     (dired-git-test--git directory "symbolic-ref" "HEAD" "refs/heads/main")
+    (dired-git-test--git directory "config" "core.hooksPath" null-device)
     (dired-git-test--git directory "config" "user.name" "Fixture")
     (dired-git-test--git directory "config" "user.email" "fixture@example.com")
-    (dired-git-test--write directory "subdir/tracked" "base")
-    (dired-git-test--git directory "add" ".")
-    (dired-git-test--git directory "commit" "-qm" "base")
-    (dired-git-test--git directory "branch" "base")
-    (dired-git-test--git directory "branch" "-q" "--set-upstream-to=base")
+    (unless unborn
+      (dired-git-test--write directory "subdir/tracked" "base")
+      (dired-git-test--git directory "add" ".")
+      (dired-git-test--git directory "commit" "-qm" "base")
+      (dired-git-test--git directory "branch" "base")
+      (dired-git-test--git directory "branch" "-q" "--set-upstream-to=base"))
     directory))
 
 (defmacro dired-git-test--with-directory (&rest body)
@@ -64,6 +67,9 @@
          (dired-mode-hook nil))
      (setenv "GIT_CONFIG_GLOBAL" null-device)
      (setenv "GIT_CONFIG_NOSYSTEM" "1")
+     (dolist (var '("GIT_DIR" "GIT_WORK_TREE" "GIT_INDEX_FILE" "GIT_COMMON_DIR"
+                    "GIT_CONFIG_COUNT" "GIT_CONFIG_PARAMETERS"))
+       (setenv var nil))
      (unwind-protect
          (progn ,@body)
        (dolist (buffer (buffer-list))
@@ -72,13 +78,13 @@
              (kill-buffer buffer))))
        (delete-directory root t))))
 
+
 (defun dired-git-test--wait (predicate)
-  "Wait for PREDICATE while processing subprocess and promise events."
+  "Wait for PREDICATE while processing subprocess events."
   (let ((deadline (+ (float-time) 10)))
     (while (and (not (funcall predicate)) (< (float-time) deadline))
       (accept-process-output nil 0.02))
-    (unless (funcall predicate)
-      (error "Dired Git did not finish updating"))))
+    (should (funcall predicate))))
 
 (defun dired-git-test--annotations ()
   "Return the displayed file names and their Git annotations."
@@ -94,86 +100,164 @@
                    (overlays-in (point-min) (point-max)))))
    (lambda (a b) (string< (car a) (car b)))))
 
-(cort-deftest dired-git-parse-porcelain
-  '((:equal
-     (dired-git--parse-status
-      (concat "# branch.oid abcdef123456\0# branch.head (detached)\0"
-              "2 rename record\0? rename source\0"))
-     '(:branch "HEAD abcdef1" :ahead nil :behind nil :changed t :untracked nil))
-    (:equal
-     (dired-git--parse-status
-      (concat "# branch.oid (initial)\0# branch.head main\0"
-              "# branch.ab +12 -3\0? newly added\0"))
-     '(:branch "main" :ahead 12 :behind 3 :changed nil :untracked t))))
+(ert-deftest dired-git-parse-porcelain ()
+  (should
+   (equal (dired-git--parse-status
+           (concat "# branch.oid abcdef123456\0# branch.head (detached)\0"
+                   "2 rename record\0? rename source\0"))
+          '(:branch "HEAD abcdef1" :ahead nil :behind nil :changed t
+            :untracked nil :unborn nil)))
+  (should
+   (equal (dired-git--parse-status
+           (concat "# branch.oid (initial)\0# branch.head main\0"
+                   "? new\nfilename\0"))
+          '(:branch "main" :ahead nil :behind nil :changed nil
+            :untracked t :unborn t)))
+  (should-not (dired-git--parse-status "")))
 
-(cort-deftest dired-git-refresh-and-revert
-  '((:equal
-     (dired-git-test--with-directory
-       (let ((ahead (dired-git-test--repository root "ahead"))
-             (clean (dired-git-test--repository root "clean's repo"))
-             (dirty (dired-git-test--repository root "dirty")))
-         (make-directory (expand-file-name "non-git" root))
-         (make-directory (expand-file-name "broken/.git" root) t)
-         (dired-git-test--write ahead "subdir/tracked" "ahead")
-         (dired-git-test--git ahead "commit" "-qam" "ahead")
-         (dired-git-test--write dirty "new" "untracked")
-         (with-current-buffer (dired-noselect root)
-           (dired-git-mode 1)
-           (dired-git-test--wait (lambda () dired-git--cache))
-           (let ((first (dired-git-test--annotations)))
-             (dired-git-test--write clean "subdir/tracked" "changed")
-             (revert-buffer)
-             (dired-git-test--wait (lambda () (not dired-git--request)))
-             (list first (dired-git-test--annotations))))))
-     '((("ahead" . " main  +1 -0  clean")
-        ("clean's repo" . " main  +0 -0  clean")
-        ("dirty" . " main  +0 -0  untracked"))
-       (("ahead" . " main  +1 -0  clean")
-        ("clean's repo" . " main  +0 -0  modified")
-        ("dirty" . " main  +0 -0  untracked"))))))
+(ert-deftest dired-git-refresh-and-revert ()
+  (dired-git-test--with-directory
+    (let ((ahead (dired-git-test--repository root "ahead"))
+          (clean (dired-git-test--repository root "clean's [repo]"))
+          (dirty (dired-git-test--repository root "dirty"))
+          (dired-git-parallel 2))
+      (make-directory (expand-file-name "non-git" root))
+      (make-directory (expand-file-name "broken/.git" root) t)
+      (dired-git-test--write ahead "subdir/tracked" "ahead")
+      (dired-git-test--git ahead "commit" "-qam" "ahead")
+      (dired-git-test--write dirty "new" "untracked")
+      (with-current-buffer (dired-noselect root)
+        (dired-git-mode 1)
+        (dired-git-test--wait (lambda () dired-git--cache))
+        (should
+         (equal (dired-git-test--annotations)
+                '(("ahead" . " main  +1 -0  clean")
+                  ("clean's [repo]" . " main  +0 -0  clean")
+                  ("dirty" . " main  +0 -0  untracked"))))
+        (dired-git-test--write clean "subdir/tracked" "changed")
+        (rename-file dirty (expand-file-name "renamed" root))
+        (revert-buffer)
+        (dired-git-test--wait (lambda () (not dired-git--request)))
+        (should
+         (equal (dired-git-test--annotations)
+                '(("ahead" . " main  +1 -0  clean")
+                  ("clean's [repo]" . " main  +0 -0  modified")
+                  ("renamed" . " main  +0 -0  untracked"))))))))
 
-(cort-deftest dired-git-ignores-non-root-directories
-  '((:equal
-     (dired-git-test--with-directory
-       (let ((repository (dired-git-test--repository root "repo")))
-         (with-current-buffer (dired-noselect repository)
-           (dired-git-mode 1)
-           (dired-git-test--wait (lambda () dired-git--cache))
-           (dired-git-test--annotations))))
-     nil)))
+(ert-deftest dired-git-ignores-non-root-directories ()
+  (dired-git-test--with-directory
+    (let ((repository (dired-git-test--repository root "repo")))
+      ;; A bogus nested marker must not resolve to the enclosing worktree.
+      (make-directory (expand-file-name "broken/.git" repository) t)
+      (with-current-buffer (dired-noselect repository)
+        (dired-git-mode 1)
+        (dired-git-test--wait (lambda () dired-git--cache))
+        (should-not (dired-git-test--annotations))))))
 
-(cort-deftest dired-git-insert-subdirectory
-  '((:equal
-     (dired-git-test--with-directory
-       (let ((container (expand-file-name "container" root)))
-         (dired-git-test--repository container "repo")
-         (with-current-buffer (dired-noselect root)
-           (dired-git-mode 1)
-           (dired-git-test--wait (lambda () (not dired-git--request)))
-           (dired-insert-subdir container)
-           (dired-git-test--wait (lambda () (not dired-git--request)))
-           (dired-git-test--annotations))))
-     '(("repo" . " main  +0 -0  clean")))))
+(ert-deftest dired-git-annotates-unborn-and-linked-worktrees ()
+  (dired-git-test--with-directory
+    (dired-git-test--repository root "empty" t)
+    (let ((repository (dired-git-test--repository root "source"))
+          (linked (expand-file-name "linked [worktree]" root)))
+      (dired-git-test--git repository "worktree" "add" "-q" "-b" "linked" linked)
+      (should (file-regular-p (expand-file-name ".git" linked)))
+      (with-current-buffer (dired-noselect root)
+        (dired-git-mode 1)
+        (dired-git-test--wait (lambda () dired-git--cache))
+        (should
+         (equal (dired-git-test--annotations)
+                '(("empty" . " main  no upstream  no commits  clean")
+                  ("linked [worktree]" . " linked  no upstream  clean")
+                  ("source" . " main  +0 -0  clean"))))))))
 
-(cort-deftest dired-git-disable-during-refresh
-  '((:equal
-     (dired-git-test--with-directory
-       (dired-git-test--repository root "repo")
-       (with-current-buffer (dired-noselect root)
-         (dired-git-mode 1)
-         (dired-git-test--wait (lambda () dired-git--cache))
-         (let ((before (dired-git-test--annotations))
-               resolve refresh)
-           (cl-letf (((symbol-function 'dired-git--status)
-                      (lambda (_directory)
-                        (promise-new (lambda (done _reject)
-                                       (setq resolve done))))))
-             (setq refresh (dired-git-refresh)))
-           (dired-git-test--wait (lambda () resolve))
-           (dired-git-mode -1)
-           (funcall resolve '(:branch "stale"))
-           (promise-wait-value (promise-wait 5 refresh))
-           (list before (dired-git-test--annotations) dired-git--cache))))
-     '((("repo" . " main  +0 -0  clean")) nil nil))))
+(ert-deftest dired-git-insert-subdirectory ()
+  (dired-git-test--with-directory
+    (let ((container (expand-file-name "container" root)))
+      (dired-git-test--repository container "repo")
+      (with-current-buffer (dired-noselect root)
+        (dired-git-mode 1)
+        (dired-insert-subdir container)
+        (dired-git-test--wait (lambda () (not dired-git--request)))
+        (should
+         (equal (dired-git-test--annotations) '(("repo" . " main  +0 -0  clean"))))))))
+
+(ert-deftest dired-git-newest-request-wins-and-disable-clears ()
+  (dired-git-test--with-directory
+    (dired-git-test--repository root "repo")
+    (with-current-buffer (dired-noselect root)
+      (dired-git-mode 1)
+      (dired-git-test--wait (lambda () dired-git--cache))
+      (let (callbacks)
+        (cl-letf (((symbol-function 'dired-git--start)
+                   (lambda (_directory _args callback &optional _quiet)
+                     (push callback callbacks))))
+          (dired-git-refresh)
+          (dired-git-refresh)
+          (dired-git-refresh-using-cache)
+          (should (= (length callbacks) 2))
+          (funcall (nth 0 callbacks) t "# branch.head newest\0")
+          (funcall (nth 1 callbacks) t "# branch.head stale\0")
+          (should (equal (dired-git-test--annotations)
+                         '(("repo" . " newest  no upstream  clean"))))
+          (dired-git-refresh)
+          (narrow-to-region (point-min) (point-min))
+          (dired-git-mode -1)
+          (funcall (car callbacks) t "# branch.head stale\0")
+          (widen)
+          (should-not (dired-git-test--annotations))
+          (should-not dired-git--cache))))))
+
+(ert-deftest dired-git-run-parses-literal-arguments ()
+  (should
+   (equal (dired-git--split-arguments
+           "  git log --format=\"%h %s\" 'a b' c\\ d \"\" '$HOME' ; ")
+          '("git" "log" "--format=%h %s" "a b" "c d" "" "$HOME" ";")))
+  (should-error (dired-git--split-arguments "git log 'oops") :type 'user-error)
+  (should-error (dired-git--split-arguments "git log \\") :type 'user-error)
+  (should-error (dired-git--ref-argument "--help") :type 'user-error))
+
+(ert-deftest dired-git-batch-results-and-automatic-refresh ()
+  (dired-git-test--with-directory
+    (let* ((repository (dired-git-test--repository root "repo [with spaces]"))
+           (ordinary (expand-file-name "ordinary" root))
+           (broken (expand-file-name "broken" root))
+           (file "name with spaces")
+           (message-text "Fix \"literal\" quotes and keep $HOME")
+           results)
+      (make-directory ordinary)
+      (make-directory (expand-file-name ".git" broken) t)
+      (dired-git-test--write repository file "stage me")
+      (unwind-protect
+          (save-window-excursion
+            (with-current-buffer (dired-noselect root)
+              (dired-git-mode 1)
+              (dired-git-test--wait (lambda () dired-git--cache))
+              (dolist (directory (list ordinary broken repository))
+                (should (dired-goto-file directory))
+                (dired-mark 1))
+              (setq results (dired-git-run "git add -- 'name with spaces'"))
+              (dired-git-test--wait
+               (lambda () (and (with-current-buffer results (derived-mode-p 'special-mode))
+                               (not dired-git--request))))
+              (with-current-buffer results
+                (should (string-match-p (regexp-quote (concat repository " [ok]"))
+                                        (buffer-string)))
+                (should (string-match-p (regexp-quote (concat broken " [failed]"))
+                                        (buffer-string)))
+                (should (string-match-p (regexp-quote (concat ordinary " [skipped:"))
+                                        (buffer-string))))
+              (should (equal (dired-git-test--annotations)
+                             '(("repo [with spaces]" . " main  +0 -0  modified"))))
+              (kill-buffer results)
+              (setq results (dired-git-commit message-text))
+              (dired-git-test--wait
+               (lambda () (and (with-current-buffer results (derived-mode-p 'special-mode))
+                               (not dired-git--request))))
+              (should (equal (string-trim
+                              (dired-git-test--git repository "log" "-1" "--format=%s"))
+                             message-text))
+              (should (equal (dired-git-test--annotations)
+                             '(("repo [with spaces]" . " main  +1 -0  clean"))))))
+        (when (buffer-live-p results) (kill-buffer results))))))
 
 ;;; dired-git-tests.el ends here

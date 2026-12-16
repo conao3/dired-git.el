@@ -13,8 +13,8 @@ Git integration for Emacs Dired. Display branch names, ahead/behind counts, and 
 - Display Git branch information alongside directory entries
 - Show commits ahead/behind remote tracking branch
 - Execute Git commands on multiple marked directories at once
-- Asynchronous processing for responsive UI
-- Integration with =all-the-icons= for visual indicators
+- Asynchronous status and batch commands with a per-directory results buffer
+- Optional =all-the-icons= branch icons
 
 * Screenshots
 
@@ -27,10 +27,8 @@ Combined with =dired-hide-details-mode=:
 * Requirements
 
 - Emacs 26.1 or later
-- [[https://github.com/chuntaro/emacs-async-await][async-await]]
-- [[https://github.com/jwiegley/emacs-async][async]]
-- [[https://github.com/domtronn/all-the-icons.el][all-the-icons]]
-- [[https://github.com/conao3/ppp.el][ppp]]
+- Git with porcelain v2 status and =--ahead-behind= support
+- Optional: [[https://github.com/domtronn/all-the-icons.el][all-the-icons]] and its Octicons font for branch icons in graphical Emacs
 
 * Installation
 
@@ -59,15 +57,21 @@ Enable =dired-git-mode= in Dired buffers to display Git information. The mode sh
 
 - Branch name or abbreviated commit ID for detached HEAD
 - Commit counts ahead of and behind the configured upstream, or =no upstream=
-- Working tree status (=clean=, =modified=, or =untracked=)
+- Working tree status (=clean=, =modified=, =untracked=, or both modified and untracked)
+- =no commits= if the current branch has no commit yet
 
-Each repository root listed in Dired gets its own annotation. An ordinary
-directory inside a repository receives none. Press =g= to reread the listing
-and refresh the Git data.
+Each local Git worktree root listed in Dired gets its own annotation, including
+linked worktrees. Ordinary subdirectories and remote Dired listings are not
+annotated. Press =g= to reread the listing and refresh the Git data, or choose
+=refresh= from the ~=~ menu to update the annotations without rereading Dired.
 
 ** Batch Operations
 
-Mark directories in Dired and use these commands to operate on all of them:
+Mark worktree roots in Dired, or leave them unmarked to act on the entry at
+point. Ordinary files, non-repository directories, and remote directories are
+skipped. When the batch finishes, a =*Dired Git*= buffer shows each worktree's
+output and whether Git succeeded, failed, or was skipped. The annotations
+refresh automatically after the batch.
 
 | Key | Command                | Description                              |
 |-----+------------------------+------------------------------------------|
@@ -87,7 +91,12 @@ Available commands:
 - =dired-git-merge= - Merge branch
 - =dired-git-tag= - Create tag
 - =dired-git-reset-hard= - Hard reset
-- =dired-git-run= - Run arbitrary git command
+- =dired-git-run= - Run a Git command with custom arguments
+
+For example, enter ~git log -1 --format="%h %s"~ or ~git add -- "a file.txt"~
+at the =dired-git-run= prompt. Single and double quotes and backslashes can group
+arguments. No shell runs, so operators such as pipes and redirects and
+expansions such as =$HOME= are not interpreted.
 
 * Configuration
 
@@ -113,9 +122,11 @@ Contributions are welcome. Please open an issue or submit a pull request on GitH
 
 ** Development Setup
 
-1. Install [[https://github.com/cask/cask][Cask]] for dependency management
-2. Run =make= to set up git hooks
-3. Run =make check= to compile, lint, and test the package
+Run =make check= to byte-compile with warnings treated as errors, check
+docstrings, and run the ERT tests against temporary local Git repositories.
+This does not require a network connection or external Emacs packages. For the
+additional package metadata check used in CI, install
+[[https://github.com/cask/cask][Cask]] and run =make package-lint=.
 
 * License
 

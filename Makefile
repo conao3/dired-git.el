@@ -22,14 +22,14 @@ PACKAGE_NAME := dired-git
 REPO_NAME    := dired-git.el
 
 EMACS        ?= emacs
-CASK        ?= cask
+CASK         ?= cask
 ELS          := dired-git.el
 
 GIT_HOOKS    := pre-commit
 
 ##################################################
 
-.PHONY: all git-hook help build lint test check clean
+.PHONY: all git-hook help build lint test check package-lint clean
 
 all: git-hook help
 
@@ -51,7 +51,7 @@ help:
 	$(info ========)
 	$(info   - make clean    # Clean compiled files)
 	$(info )
-	$(info This Makefile required `cask`)
+	$(info Optional metadata lint uses `cask`)
 	$(info See https://github.com/$(REPO_USER)/$(REPO_NAME)#contribution)
 	$(info )
 
@@ -61,22 +61,24 @@ help:
 	EMACS="$(EMACS)" $(CASK) install
 	touch $@
 
-%.elc: %.el .cask/installed
-	EMACS="$(EMACS)" $(CASK) exec $(EMACS) -Q --batch \
+%.elc: %.el
+	$(EMACS) -Q --batch \
 	  --eval '(setq byte-compile-error-on-warn t)' -f batch-byte-compile $<
 
 ##############################
 
 build: $(ELS:%.el=%.elc)
 
-lint: .cask/installed
-	EMACS="$(EMACS)" $(CASK) emacs --batch -l package-lint \
-	  -f package-lint-batch-and-exit $(ELS)
-	EMACS="$(EMACS)" $(CASK) exec $(EMACS) -Q --batch -l checkdoc $(ELS) \
+lint:
+	$(EMACS) -Q --batch -l checkdoc $(ELS) \
 	  --eval '(let ((checkdoc-pending-errors nil) (checkdoc-diagnostic-buffer "*dired-git checkdoc*")) (checkdoc-current-buffer t) (with-current-buffer checkdoc-diagnostic-buffer (goto-char (point-min)) (when (re-search-forward ":[0-9]+: " nil t) (princ (buffer-string)) (kill-emacs 1))))'
 
+package-lint: .cask/installed
+	EMACS="$(EMACS)" $(CASK) emacs --batch -l package-lint \
+	  -f package-lint-batch-and-exit $(ELS)
+
 test: build
-	EMACS="$(EMACS)" $(CASK) exec $(EMACS) -Q --batch -L . -l test/dired-git-tests.el -f cort-test-run
+	$(EMACS) -Q --batch -L . -l test/dired-git-tests.el -f ert-run-tests-batch-and-exit
 
 check: lint test
 
