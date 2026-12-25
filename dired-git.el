@@ -133,16 +133,26 @@
 (defun dired-git--start (directory args callback &optional quiet)
   "Run Git with ARGS in DIRECTORY, calling CALLBACK with success and output.
 When QUIET is non-nil, keep stderr out of the output."
-  (let ((default-directory (file-name-as-directory directory))
-        (process-environment (copy-sequence process-environment))
-        (output (generate-new-buffer " *dired-git output*"))
-        (stderr (when quiet (generate-new-buffer " *dired-git stderr*"))))
+  (let* ((default-directory (file-name-as-directory directory))
+         (process-environment (copy-sequence process-environment))
+         (parent (file-name-directory
+                  (directory-file-name (file-truename default-directory))))
+         (git-dir (when (string-match-p (regexp-quote path-separator) parent)
+                    ;; Git cannot represent this parent as a discovery ceiling.
+                    '("--git-dir=.git")))
+         (output (generate-new-buffer " *dired-git output*"))
+         (stderr (when quiet (generate-new-buffer " *dired-git stderr*"))))
     (setenv "GIT_TERMINAL_PROMPT" "0")
+    ;; Let Git discover .git so that it checks the repository's ownership, but
+    ;; keep it from falling back to an enclosing repository.
+    (setenv "GIT_DIR" nil)
+    (setenv "GIT_CEILING_DIRECTORIES"
+            (concat parent path-separator (getenv "GIT_CEILING_DIRECTORIES")))
     (let ((process
            (condition-case err
                (make-process
                 :name "dired-git" :buffer output :stderr stderr
-                :command (append '("git" "--git-dir=.git" "--work-tree=.") args)
+                :command (append '("git") git-dir '("--work-tree=.") args)
                 :connection-type 'pipe :noquery t
                 :sentinel
                 (lambda (process _event)
@@ -199,7 +209,8 @@ Pass QUIET to the subprocess runner to omit stderr."
   (let ((table (make-hash-table :test #'equal)))
     (dired-git--run-queue
      directories
-     '("--no-optional-locks" "status" "--porcelain=v2" "-z"
+     ;; An empty value keeps the repository's monitor command from running.
+     '("-c" "core.fsmonitor=" "--no-optional-locks" "status" "--porcelain=v2" "-z"
        "--branch" "--ahead-behind" "--untracked-files=normal")
      (lambda (directory success output)
        (when success

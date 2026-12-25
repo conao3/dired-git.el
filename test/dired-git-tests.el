@@ -154,6 +154,56 @@
         (dired-git-test--wait (lambda () dired-git--cache))
         (should-not (dired-git-test--annotations))))))
 
+(ert-deftest dired-git-refresh-does-not-run-repository-fsmonitor ()
+  (dired-git-test--with-directory
+    (let ((repository (dired-git-test--repository root "repo"))
+          (marker (expand-file-name "executed" root)))
+      (dired-git-test--git repository "config" "core.fsmonitor"
+                           (format "touch %s; false" (shell-quote-argument marker)))
+      ;; Confirm that this fixture is a working monitor command.
+      (dired-git-test--git repository "status")
+      (should (file-exists-p marker))
+      (delete-file marker)
+      (with-current-buffer (dired-noselect root)
+        (dired-git-mode 1)
+        (dired-git-test--wait (lambda () dired-git--cache))
+        (should (equal (dired-git-test--annotations)
+                       '(("repo" . " main  +0 -0  clean"))))
+        (should-not (file-exists-p marker))))))
+
+(ert-deftest dired-git-respects-repository-ownership ()
+  (skip-unless (and (eq (user-uid) 0) (executable-find "chown")))
+  (dired-git-test--with-directory
+    (setenv "SUDO_UID" nil)
+    (let ((foreign (dired-git-test--repository root "foreign")))
+      (dired-git-test--repository root "own")
+      (should (zerop (call-process "chown" nil nil nil "-R" "65534" foreign)))
+      (should-error (dired-git-test--git foreign "status"))
+      (with-current-buffer (dired-noselect root)
+        (dired-git-mode 1)
+        (dired-git-test--wait (lambda () dired-git--cache))
+        (should (equal (dired-git-test--annotations)
+                       '(("own" . " main  +0 -0  clean"))))))))
+
+(ert-deftest dired-git-commands-stay-in-the-listed-directory ()
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (dired-git-test--with-directory
+    (dolist (name '("plain" "with:separator"))
+      (let* ((repository (dired-git-test--repository root name))
+             (broken (expand-file-name "broken" repository))
+             (link (expand-file-name (concat name "-link") root))
+             (process-environment (copy-sequence process-environment)))
+        (make-directory (expand-file-name ".git" broken) t)
+        (make-symbolic-link broken link)
+        (setenv "GIT_DIR" (expand-file-name ".git" repository))
+        (setenv "GIT_CEILING_DIRECTORIES" "/nonexistent")
+        (dolist (case `((,repository . t) (,broken . nil) (,link . nil)))
+          (let ((result 'pending))
+            (dired-git--start (car case) '("rev-parse" "--git-dir")
+                              (lambda (success _output) (setq result success)))
+            (dired-git-test--wait (lambda () (not (eq result 'pending))))
+            (should (eq result (cdr case)))))))))
+
 (ert-deftest dired-git-annotates-unborn-and-linked-worktrees ()
   (dired-git-test--with-directory
     (dired-git-test--repository root "empty" t)
