@@ -115,6 +115,43 @@
             :untracked t :unborn t)))
   (should-not (dired-git--parse-status "")))
 
+(ert-deftest dired-git-literal-detached-branch ()
+  (dired-git-test--with-directory
+    (let ((repo (dired-git-test--repository root "repo"))
+          (empty (dired-git-test--repository root "empty" t)))
+      (dired-git-test--git empty "symbolic-ref" "HEAD" "refs/heads/(detached)")
+      (dired-git-test--git repo "checkout" "-qb" "(detached)")
+      (with-current-buffer (dired-noselect root)
+        (dired-git-mode 1)
+        (cl-flet ((check (label)
+                    (dired-git-test--wait (lambda () (not dired-git--request)))
+                    (should (equal (dired-git-test--annotations)
+                                   (list '("empty" . " (detached)  no upstream  no commits  clean")
+                                         (cons "repo" label))))))
+          (check " (detached)  no upstream  clean")
+          (dired-git-test--git repo "branch" "--set-upstream-to=base")
+          (dired-git-refresh)
+          (check " (detached)  +0 -0  clean")
+          (dired-git-test--git repo "checkout" "-q" "--detach")
+          (dired-git-refresh)
+          (check (format " HEAD %s  no upstream  clean"
+                         (substring (dired-git-test--git repo "rev-parse" "HEAD") 0 7))))))))
+
+(ert-deftest dired-git-empty-cache-clears-overlays-without-scanning ()
+  (dired-git-test--with-directory
+    (with-current-buffer (dired-noselect root)
+      (dired-git-mode 1)
+      (should (zerop (hash-table-count dired-git--cache)))
+      (let ((overlay (make-overlay 1 2))
+            (request (list 'pending)))
+        (overlay-put overlay 'dired-git-overlay t)
+        (setq dired-git--request request)
+        (cl-letf (((symbol-function 'dired-git--map-entries)
+                   (lambda (_) (ert-fail "Unexpected alignment scan"))))
+          (dired-git-refresh-using-cache))
+        (should-not (overlay-buffer overlay))
+        (should (eq request dired-git--request))))))
+
 (ert-deftest dired-git-refresh-and-revert ()
   (dired-git-test--with-directory
     (let ((ahead (dired-git-test--repository root "ahead"))

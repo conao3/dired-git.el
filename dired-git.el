@@ -124,7 +124,8 @@
          ((or (string-prefix-p "1 " record) (string-prefix-p "u " record))
           (setq changed t)))))
     (when branch
-      (list :branch (if (and (equal branch "(detached)") oid)
+      (list :branch (if (and (equal branch "(detached)") oid
+                             (not (equal oid "(initial)")))
                         (concat "HEAD " (substring oid 0 (min 7 (length oid))))
                       branch)
             :ahead ahead :behind behind :changed changed :untracked untracked
@@ -206,7 +207,9 @@ Pass QUIET to the subprocess runner to omit stderr."
 
 (defun dired-git--collect (buffer request directories)
   "Collect Git status for DIRECTORIES while REQUEST is current in BUFFER."
-  (let ((table (make-hash-table :test #'equal)))
+  (let ((table (make-hash-table :test #'equal))
+        (active (lambda () (dired-git--current-request-p buffer request)))
+        ambiguous)
     (dired-git--run-queue
      directories
      ;; An empty value keeps the repository's monitor command from running.
@@ -215,17 +218,29 @@ Pass QUIET to the subprocess runner to omit stderr."
      (lambda (directory success output)
        (when success
          (let ((status (dired-git--parse-status output)))
-           (when status (puthash directory status table)))))
+           (when status
+             (puthash directory status table)
+             ;; Only a generated HEAD label can contain a space.  Git also
+             ;; reports "(detached)" for a branch literally named that.
+             (when (string-prefix-p "HEAD " (plist-get status :branch))
+               (push directory ambiguous))))))
      (lambda ()
-       (when (dired-git--current-request-p buffer request)
-         (with-current-buffer buffer
-           (save-restriction
-             (widen)
-             (setq dired-git--request nil
-                   dired-git--cache table)
-             (dired-git--render table)))))
-     (lambda () (dired-git--current-request-p buffer request))
-     t)))
+       (dired-git--run-queue
+        ambiguous '("symbolic-ref" "-q" "HEAD")
+        (lambda (directory success output)
+          (when (and success (equal (string-trim-right output)
+                                    "refs/heads/(detached)"))
+            (plist-put (gethash directory table) :branch "(detached)")))
+        (lambda ()
+          (when (funcall active)
+            (with-current-buffer buffer
+              (save-restriction
+                (widen)
+                (setq dired-git--request nil
+                      dired-git--cache table)
+                (dired-git--render table)))))
+        active t))
+     active t)))
 
 (defun dired-git--annotation (status)
   "Format the Git annotation for STATUS."
@@ -253,21 +268,22 @@ Pass QUIET to the subprocess runner to omit stderr."
 (defun dired-git--render (table)
   "Replace Git overlays with annotations from TABLE."
   (dired-git--remove-overlays)
-  (let ((column 0)
-        entries)
-    (dired-git--map-entries
-     (lambda (file)
-       (setq column (max column (current-column)))
-       (let ((status (gethash file table)))
-         (when status (push (cons (point) status) entries)))))
-    (pcase-dolist (`(,pos . ,status) entries)
-      (let ((overlay (make-overlay (1- pos) pos)))
-        (overlay-put overlay 'dired-git-overlay t)
-        (overlay-put overlay 'evaporate t)
-        (overlay-put overlay 'after-string
-                     (concat (propertize " " 'display
-                                         `(space :align-to ,(+ column 2)))
-                             (dired-git--annotation status)))))))
+  (unless (zerop (hash-table-count table))
+    (let ((column 0)
+          entries)
+      (dired-git--map-entries
+       (lambda (file)
+         (setq column (max column (current-column)))
+         (let ((status (gethash file table)))
+           (when status (push (cons (point) status) entries)))))
+      (pcase-dolist (`(,pos . ,status) entries)
+        (let ((overlay (make-overlay (1- pos) pos)))
+          (overlay-put overlay 'dired-git-overlay t)
+          (overlay-put overlay 'evaporate t)
+          (overlay-put overlay 'after-string
+                       (concat (propertize " " 'display
+                                           `(space :align-to ,(+ column 2)))
+                               (dired-git--annotation status))))))))
 
 ;;;###autoload
 (defun dired-git-refresh (&optional buffer cachep)
